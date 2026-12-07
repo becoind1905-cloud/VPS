@@ -1,3 +1,4 @@
+using EkkoBatchVideo.AuthServer;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -21,52 +22,127 @@ var trialClaims = new ConcurrentDictionary<string, TrialClaim>(StringComparer.Or
 var registrationGate = new object();
 var databaseUrl = Environment.GetEnvironmentVariable("DATABASE_URL");
 var adminKey = Environment.GetEnvironmentVariable("EKKO_ADMIN_KEY") ?? "change-this-admin-key";
-if (!string.IsNullOrWhiteSpace(databaseUrl))
+var requireDatabase = string.Equals(Environment.GetEnvironmentVariable("RENDER"), "true", StringComparison.OrdinalIgnoreCase) ||
+    string.Equals(Environment.GetEnvironmentVariable("EKKO_REQUIRE_DATABASE"), "true", StringComparison.OrdinalIgnoreCase);
+var availability = new DatabaseAvailability(requireDatabase || !string.IsNullOrWhiteSpace(databaseUrl));
+if (!availability.Persistent)
 {
-    using var connection = new NpgsqlConnection(NormalizeConnectionString(databaseUrl));
-    connection.Open();
-    using var create = new NpgsqlCommand("CREATE TABLE IF NOT EXISTS accounts (email text PRIMARY KEY, password_hash text NOT NULL, expires_at timestamptz NOT NULL, device_id text NULL)", connection);
-    create.ExecuteNonQuery();
-    using var alter = new NpgsqlCommand("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS device_id text NULL", connection);
-    alter.ExecuteNonQuery();
-    using var select = new NpgsqlCommand("SELECT email,password_hash,expires_at,device_id FROM accounts", connection);
-    using var reader = select.ExecuteReader();
-    while (reader.Read()) users[reader.GetString(0)] = new User(reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2), reader.IsDBNull(3) ? null : reader.GetString(3));
-}
-else if (File.Exists(database))
-    foreach (var user in System.Text.Json.JsonSerializer.Deserialize<List<User>>(File.ReadAllText(database)) ?? []) users[user.Email] = user;
-
-
-// Keep device claims independently from accounts: deleting/resetting an account never resets its trial.
-if (!string.IsNullOrWhiteSpace(databaseUrl))
-{
-    using var connection = new NpgsqlConnection(NormalizeConnectionString(databaseUrl));
-    connection.Open();
-    using (var create = new NpgsqlCommand("CREATE TABLE IF NOT EXISTS device_trial_claims (device_key text PRIMARY KEY, account_name text NOT NULL, claimed_at timestamptz NOT NULL)", connection))
-        create.ExecuteNonQuery();
-    foreach (var user in users.Values.Where(u => !string.IsNullOrWhiteSpace(u.DeviceId)))
-    {
-        using var seed = new NpgsqlCommand("INSERT INTO device_trial_claims(device_key,account_name,claimed_at) VALUES($1,$2,$3) ON CONFLICT(device_key) DO NOTHING", connection);
-        seed.Parameters.AddWithValue(DeviceClaimKey("login", user.DeviceId!));
-        seed.Parameters.AddWithValue(user.Email);
-        seed.Parameters.AddWithValue(DateTimeOffset.UtcNow);
-        seed.ExecuteNonQuery();
-    }
-    using var select = new NpgsqlCommand("SELECT device_key,account_name,claimed_at FROM device_trial_claims", connection);
-    using var reader = select.ExecuteReader();
-    while (reader.Read()) trialClaims[reader.GetString(0)] = new TrialClaim(reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2));
-}
-else
-{
+    if (File.Exists(database))
+        foreach (var user in JsonSerializer.Deserialize<List<User>>(File.ReadAllText(database)) ?? []) users[user.Email] = user;
     if (File.Exists(trialDatabase))
-        foreach (var claim in JsonSerializer.Deserialize<List<TrialClaim>>(File.ReadAllText(trialDatabase)) ?? [])
-            trialClaims[claim.DeviceKey] = claim;
+        foreach (var claim in JsonSerializer.Deserialize<List<TrialClaim>>(File.ReadAllText(trialDatabase)) ?? []) trialClaims[claim.DeviceKey] = claim;
     foreach (var user in users.Values.Where(u => !string.IsNullOrWhiteSpace(u.DeviceId)))
     {
         var key = DeviceClaimKey("login", user.DeviceId!);
         trialClaims.TryAdd(key, new TrialClaim(key, user.Email, DateTimeOffset.UtcNow));
     }
     SaveTrialClaims();
+    availability.Connected();
+}
+else
+{
+    // Bind HTTP before touching Postgres: an unavailable database must not crash the web server.
+    app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(() => RecoverDatabaseAsync(app.Lifetime.ApplicationStopping)));
+}
+
+void LoadDatabase()
+{
+    if (string.IsNullOrWhiteSpace(databaseUrl)) throw new InvalidOperationException("Persistent database configuration is required.");
+    var loadedUsers = new List<User>();
+    var loadedClaims = new List<TrialClaim>();
+    using var connection = new NpgsqlConnection(NormalizeConnectionString(databaseUrl!));
+    connection.Open();
+    using var transaction = connection.BeginTransaction();
+    using (var schema = new NpgsqlCommand("CREATE TABLE IF NOT EXISTS accounts (email text PRIMARY KEY, password_hash text NOT NULL, expires_at timestamptz NOT NULL, device_id text NULL); ALTER TABLE accounts ADD COLUMN IF NOT EXISTS device_id text NULL; CREATE TABLE IF NOT EXISTS device_trial_claims (device_key text PRIMARY KEY, account_name text NOT NULL, claimed_at timestamptz NOT NULL)", connection, transaction))
+        schema.ExecuteNonQuery();
+    using (var command = new NpgsqlCommand("SELECT email,password_hash,expires_at,device_id FROM accounts", connection, transaction))
+    using (var reader = command.ExecuteReader())
+        while (reader.Read()) loadedUsers.Add(new User(reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+    foreach (var user in loadedUsers.Where(u => !string.IsNullOrWhiteSpace(u.DeviceId)))
+    {
+        using var seed = new NpgsqlCommand("INSERT INTO device_trial_claims(device_key,account_name,claimed_at) VALUES($1,$2,$3) ON CONFLICT(device_key) DO NOTHING", connection, transaction);
+        seed.Parameters.AddWithValue(DeviceClaimKey("login", user.DeviceId!));
+        seed.Parameters.AddWithValue(user.Email); seed.Parameters.AddWithValue(DateTimeOffset.UtcNow); seed.ExecuteNonQuery();
+    }
+    using (var command = new NpgsqlCommand("SELECT device_key,account_name,claimed_at FROM device_trial_claims", connection, transaction))
+    using (var reader = command.ExecuteReader())
+        while (reader.Read()) loadedClaims.Add(new TrialClaim(reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2)));
+    transaction.Commit();
+    // Publish a complete snapshot only after every read/migration succeeds. Never fall back to an empty local store.
+    users.Clear(); foreach (var user in loadedUsers) users[user.Email] = user;
+    trialClaims.Clear(); foreach (var claim in loadedClaims) trialClaims[claim.DeviceKey] = claim;
+}
+
+async Task RecoverDatabaseAsync(CancellationToken stopping)
+{
+    var failures = 0;
+    var probeSeconds = int.TryParse(Environment.GetEnvironmentVariable("EKKO_DB_PROBE_SECONDS"), out var interval) ? Math.Clamp(interval, 1, 60) : 15;
+    try
+    {
+        while (!stopping.IsCancellationRequested)
+        {
+            await availability.Gate.WaitAsync(stopping);
+            try
+            {
+                if (!availability.Ready) LoadDatabase();
+                else
+                {
+                    using var connection = new NpgsqlConnection(NormalizeConnectionString(databaseUrl!));
+                    await connection.OpenAsync(stopping);
+                    using var command = new NpgsqlCommand("SELECT 1", connection);
+                    await command.ExecuteScalarAsync(stopping);
+                }
+                if (!availability.Ready) app.Logger.LogInformation("Database connection restored; account snapshot loaded.");
+                availability.Connected(); failures = 0;
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                availability.Disconnected(); failures++;
+                app.Logger.LogWarning("Database unavailable ({ErrorType}, SQL state {SqlState}); automatic recovery remains active.", ex.GetType().Name, (ex as PostgresException)?.SqlState ?? "connection");
+            }
+            finally { availability.Gate.Release(); }
+            var delay = failures == 0 ? probeSeconds : Math.Min(30, 2 * Math.Pow(2, Math.Min(failures - 1, 4)));
+            await Task.Delay(TimeSpan.FromSeconds(delay), stopping);
+        }
+    }
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+}
+
+app.Use(async (context, next) =>
+{
+    if (!context.Request.Path.StartsWithSegments("/api") || context.Request.Path == "/api/health" || context.Request.Path == "/api/live" || context.Request.Path == "/api/ready")
+    { await next(context); return; }
+    // Serialize state mutations and recovery, including first-device binding and administrative writes.
+    if (!availability.Ready) { await Unavailable(context); return; }
+    await availability.Gate.WaitAsync(context.RequestAborted);
+    try
+    {
+        if (!availability.Ready) { await Unavailable(context); return; }
+        var savedUsers = users.Values.Select(u => new User(u.Email, u.PasswordHash, u.ExpiresAt, u.DeviceId)).ToArray();
+        var savedClaims = trialClaims.Values.ToArray(); var savedTokens = tokens.ToArray(); var savedResets = resetTokens.ToArray();
+        try { await next(context); }
+        catch (Exception ex) when (ex is NpgsqlException or IOException or TimeoutException)
+        {
+            // A failed write must never leave an uncommitted activation/password/device in memory.
+            users.Clear(); foreach (var user in savedUsers) users[user.Email] = user;
+            trialClaims.Clear(); foreach (var claim in savedClaims) trialClaims[claim.DeviceKey] = claim;
+            tokens.Clear(); foreach (var pair in savedTokens) tokens[pair.Key] = pair.Value;
+            resetTokens.Clear(); foreach (var pair in savedResets) resetTokens[pair.Key] = pair.Value;
+            if (availability.Persistent) availability.Disconnected();
+            app.Logger.LogWarning("Account operation unavailable ({ErrorType}, SQL state {SqlState}); request state rolled back.", ex.GetType().Name, (ex as PostgresException)?.SqlState ?? "storage");
+            if (context.Response.HasStarted) throw;
+            context.Response.Clear(); await Unavailable(context);
+        }
+    }
+    finally { availability.Gate.Release(); }
+});
+async Task Unavailable(HttpContext context)
+{
+    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+    context.Response.Headers.RetryAfter = "5";
+    context.Response.Headers.CacheControl = "no-store";
+    await context.Response.WriteAsJsonAsync(new { code = "database_unavailable", message = "Máy chủ đang kết nối lại cơ sở dữ liệu. Thông tin tài khoản được giữ nguyên; vui lòng thử lại sau." }, context.RequestAborted);
 }
 
 static string DeviceClaimKey(string kind, string id) =>
@@ -119,23 +195,42 @@ bool CreateTrialAccount(User user, string trialDeviceId, string deviceId)
 }
 
 void Save() {
-    if (string.IsNullOrWhiteSpace(databaseUrl)) { File.WriteAllText(database, System.Text.Json.JsonSerializer.Serialize(users.Values)); return; }
+    if (string.IsNullOrWhiteSpace(databaseUrl)) {
+        var temporary = database + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(users.Values)); File.Move(temporary, database, true); return;
+    }
     using var connection = new NpgsqlConnection(NormalizeConnectionString(databaseUrl)); connection.Open();
-    foreach (var user in users.Values) { using var command = new NpgsqlCommand("INSERT INTO accounts(email,password_hash,expires_at,device_id) VALUES($1,$2,$3,$4) ON CONFLICT(email) DO UPDATE SET password_hash=EXCLUDED.password_hash,expires_at=EXCLUDED.expires_at,device_id=EXCLUDED.device_id", connection); command.Parameters.AddWithValue(user.Email); command.Parameters.AddWithValue(user.PasswordHash); command.Parameters.AddWithValue(user.ExpiresAt); command.Parameters.AddWithValue((object?)user.DeviceId ?? DBNull.Value); command.ExecuteNonQuery(); }
+    using var transaction = connection.BeginTransaction();
+    foreach (var user in users.Values) {
+        using var command = new NpgsqlCommand("INSERT INTO accounts(email,password_hash,expires_at,device_id) VALUES($1,$2,$3,$4) ON CONFLICT(email) DO UPDATE SET password_hash=EXCLUDED.password_hash,expires_at=EXCLUDED.expires_at,device_id=EXCLUDED.device_id", connection, transaction);
+        command.Parameters.AddWithValue(user.Email); command.Parameters.AddWithValue(user.PasswordHash); command.Parameters.AddWithValue(user.ExpiresAt); command.Parameters.AddWithValue((object?)user.DeviceId ?? DBNull.Value); command.ExecuteNonQuery();
+    }
+    transaction.Commit();
 }
 static string NormalizeConnectionString(string value) {
-    if (!value.StartsWith("postgres", StringComparison.OrdinalIgnoreCase)) return value.Replace("user=", "Username=", StringComparison.OrdinalIgnoreCase);
-    var uri = new Uri(value); var userInfo = uri.UserInfo.Split(':', 2);
-    return new NpgsqlConnectionStringBuilder { Host = uri.Host, Port = uri.Port > 0 ? uri.Port : 5432, Username = Uri.UnescapeDataString(userInfo[0]), Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "", Database = uri.AbsolutePath.Trim('/'), SslMode = SslMode.Require }.ConnectionString;
+    NpgsqlConnectionStringBuilder result;
+    if (value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) || value.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)) {
+        var uri = new Uri(value); var userInfo = uri.UserInfo.Split(':', 2);
+        result = new NpgsqlConnectionStringBuilder { Host = uri.Host, Port = uri.Port > 0 ? uri.Port : 5432, Username = Uri.UnescapeDataString(userInfo[0]), Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "", Database = uri.AbsolutePath.Trim('/'), SslMode = SslMode.Require };
+    } else {
+        var original = new System.Data.Common.DbConnectionStringBuilder { ConnectionString = value };
+        result = new NpgsqlConnectionStringBuilder();
+        foreach (string key in original.Keys) result[key.Equals("user", StringComparison.OrdinalIgnoreCase) ? "Username" : key] = original[key];
+    }
+    result.Timeout = result.Timeout > 0 ? Math.Min(result.Timeout, 6) : 6;
+    result.CommandTimeout = result.CommandTimeout > 0 ? Math.Min(result.CommandTimeout, 15) : 15;
+    result.KeepAlive = 30;
+    return result.ConnectionString;
 }
 static string Hash(string value) => Convert.ToBase64String(Rfc2898DeriveBytes.Pbkdf2(value, "EkkoAuth"u8.ToArray(), 120_000, HashAlgorithmName.SHA256, 32));
 static string NewToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
-app.MapGet("/api/health", () => Results.Ok(new {
-    status = "ok",
-    version = typeof(User).Assembly.GetName().Version?.ToString(),
-    registrationTrialMinutes = 60
-}));
+app.MapGet("/api/live", () => Results.Ok(new { status = "alive" }));
+app.MapGet("/api/health", (HttpContext context) => {
+    context.Response.Headers.CacheControl = "no-store";
+    return Results.Json(availability.Health(), statusCode: availability.Ready ? 200 : 503);
+});
+app.MapGet("/api/ready", () => Results.Json(availability.Health(), statusCode: availability.Ready ? 200 : 503));
 
 app.MapPost("/api/auth/register", (RegisterRequest request) => {
     var email = request.Email?.Trim().ToLowerInvariant() ?? "";
@@ -156,11 +251,6 @@ app.MapPost("/api/auth/register", (RegisterRequest request) => {
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
         {
             return Results.Conflict(new { message = "Tài khoản đã tồn tại." });
-        }
-        catch (Exception ex)
-        {
-            app.Logger.LogError(ex, "Could not persist trial registration.");
-            return Results.Json(new { message = "Chưa lưu được đăng ký. Vui lòng thử lại sau." }, statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         return Login(email, request.Password, device);
     }
@@ -293,7 +383,7 @@ IResult Login(string email, string password, string? deviceId) {
 bool TryResolveSession(string? token, out Session session) {
     session = new Session("", DateTimeOffset.MinValue, null);
     if (string.IsNullOrWhiteSpace(token)) return false;
-    if (tokens.TryGetValue(token, out var legacy)) { session = legacy; return true; }
+    if (!token.StartsWith("v2.", StringComparison.Ordinal) && tokens.TryGetValue(token, out var legacy)) { session = legacy; return true; }
     if (!token.StartsWith("v2.", StringComparison.Ordinal)) return false;
     var parts = token.Split('.', 3);
     if (parts.Length != 3) return false;

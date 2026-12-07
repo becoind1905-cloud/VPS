@@ -1,5 +1,13 @@
 # Ekko Tools Auth Server
 
+Khôi phục kết nối (bản 2026.12.07.114): server mở web trước, kết nối PostgreSQL ở nền và tự thử lại với khoảng chờ tối đa 30 giây. Khi database chưa sẵn sàng, API tài khoản trả HTTP 503 cùng Retry-After; không trả nhầm danh sách rỗng hoặc lỗi mật khẩu. Khi kết nối lại, server tải snapshot đầy đủ trước khi nhận yêu cầu tài khoản.
+
+Health check cho Render: `/api/live` (tiến trình HTTP đang chạy). Theo dõi trạng thái database bằng `/api/health` hoặc `/api/ready` (200 khi sẵn sàng, 503 khi đang phục hồi). Khi triển khai trên Render, thiếu `DATABASE_URL` cũng báo chưa sẵn sàng; không chuyển sang file JSON rỗng trên ổ tạm. Máy chủ khác có thể đặt `EKKO_REQUIRE_DATABASE=true` để áp dụng cùng quy tắc.
+
+Render Free vẫn có thời gian khởi động sau khi ngủ; Supabase Free vẫn có thể tạm dừng vì ít hoạt động. Cơ chế retry không thể tự khôi phục một dự án đã bị nhà cung cấp pause, đổi sai host/username/password hoặc bị xóa. Muốn tránh ngủ/pause do gói Free, cần chủ tài khoản lựa chọn gói trả phí phù hợp. Không đổi khóa quản trị khi deploy nếu muốn giữ phiên đăng nhập hiện tại.
+
+Kiểm thử database độc lập trên Windows có PostgreSQL 16: `python tools/test_auth_recovery.py`. Chỉ tạo cluster mới trên loopback trong artifacts, không dùng tài khoản hoặc database production.
+
 Chạy máy chủ:
 
 ```powershell
